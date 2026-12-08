@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
 
 use crate::error::AppError;
 use crate::google::GooglePlace;
@@ -196,6 +197,99 @@ impl Default for DataPortabilityClient {
     }
 }
 
+pub fn parse_downloaded_archive_files(
+    files: &[DownloadedArchiveFile],
+) -> Result<ParsedDataPortabilityPlaces, AppError> {
+    let mut parsed = ParsedDataPortabilityPlaces::default();
+
+    for file in files {
+        match parse_archive_file(&file.url, &file.bytes)? {
+            Some(mut places) => parsed.places.append(&mut places),
+            None => parsed.skipped_files.push(file.url.clone()),
+        }
+    }
+
+    Ok(parsed)
+}
+
+pub fn parse_archive_file(
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<Option<Vec<GooglePlace>>, AppError> {
+    let trimmed = trim_utf8_bom(bytes);
+    let lower_name = file_name.to_lowercase();
+
+    if lower_name.ends_with(".geojson")
+        || lower_name.ends_with(".json")
+        || trimmed.first().copied() == Some(b'{')
+    {
+        return parse_starred_places_geojson(trimmed).map(Some);
+    }
+
+    if lower_name.ends_with(".csv") || looks_like_csv(trimmed) {
+        return parse_saved_collections_csv(trimmed).map(Some);
+    }
+
+    Ok(None)
+}
+
+pub fn parse_starred_places_geojson(bytes: &[u8]) -> Result<Vec<GooglePlace>, AppError> {
+    let root: JsonValue = serde_json::from_slice(bytes)?;
+    let features = root
+        .get("features")
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| AppError::Parse("Data Portability GeoJSON missing features".into()))?;
+
+    Ok(features
+        .iter()
+        .filter_map(google_place_from_starred_feature)
+        .collect())
+}
+
+pub fn parse_saved_collections_csv(bytes: &[u8]) -> Result<Vec<GooglePlace>, AppError> {
+    let mut reader = csv::Reader::from_reader(bytes);
+    let headers = reader.headers().map_err(csv_error)?.clone();
+    let header_map = headers
+        .iter()
+        .enumerate()
+        .map(|(index, header)| (normalize_header(header), index))
+        .collect::<Vec<_>>();
+    let mut places = Vec::new();
+
+    for record in reader.records() {
+        let record = record.map_err(csv_error)?;
+        if record.iter().all(|field| field.trim().is_empty()) {
+            continue;
+        }
+
+        let title = field_by_any_header(&record, &header_map, &["title", "name"]);
+        let url = field_by_any_header(&record, &header_map, &["url", "link"]);
+        let notes = field_by_any_header(&record, &header_map, &["note", "notes"]);
+        let comments = field_by_any_header(&record, &header_map, &["comment", "comments"]);
+        let tags =
+            field_by_any_header(&record, &header_map, &["collection", "collections", "list"]);
+
+        places.push(GooglePlace {
+            title: title.clone(),
+            notes,
+            url,
+            tags,
+            comments,
+            latitude: None,
+            longitude: None,
+            place_name: title,
+            rating: None,
+            website: None,
+            description: None,
+            original_name: None,
+            place_id: None,
+            google_place_details: None,
+        });
+    }
+
+    Ok(places)
+}
+
 async fn parse_json_response<T: for<'de> Deserialize<'de>>(
     response: reqwest::Response,
     context: &str,
@@ -210,4 +304,101 @@ async fn parse_json_response<T: for<'de> Deserialize<'de>>(
     }
 
     Ok(serde_json::from_str(&body)?)
+}
+
+fn google_place_from_starred_feature(feature: &JsonValue) -> Option<GooglePlace> {
+    let properties = feature.get("properties")?;
+    let location = first_location(properties.get("location"));
+    let title = location
+        .and_then(|value| value.get("name"))
+        .and_then(|value| value.as_str())
+        .or_else(|| properties.get("name").and_then(|value| value.as_str()))
+        .map(|value| value.to_string());
+    let address = location
+        .and_then(|value| value.get("address"))
+        .and_then(|value| value.as_str())
+        .map(|value| value.to_string());
+    let url = properties
+        .get("google_maps_url")
+        .and_then(|value| value.as_str())
+        .map(|value| value.to_string());
+    let (latitude, longitude) = feature_coordinates(feature);
+
+    Some(GooglePlace {
+        title: title.clone(),
+        notes: None,
+        url,
+        tags: Some("Google Data Portability: maps.starred_places".into()),
+        comments: None,
+        latitude: latitude.map(|value| value.to_string()),
+        longitude: longitude.map(|value| value.to_string()),
+        place_name: title,
+        rating: None,
+        website: None,
+        description: address,
+        original_name: None,
+        place_id: None,
+        google_place_details: None,
+    })
+}
+
+fn first_location(location: Option<&JsonValue>) -> Option<&JsonValue> {
+    match location? {
+        JsonValue::Array(items) => items.first(),
+        JsonValue::Object(_) => location,
+        _ => None,
+    }
+}
+
+fn feature_coordinates(feature: &JsonValue) -> (Option<f64>, Option<f64>) {
+    let coordinates = feature
+        .get("geometry")
+        .and_then(|geometry| geometry.get("coordinates"))
+        .and_then(|coordinates| coordinates.as_array());
+    let Some(coordinates) = coordinates else {
+        return (None, None);
+    };
+
+    let longitude = coordinates.first().and_then(|value| value.as_f64());
+    let latitude = coordinates.get(1).and_then(|value| value.as_f64());
+
+    match (latitude, longitude) {
+        (Some(0.0), Some(0.0)) => (None, None),
+        _ => (latitude, longitude),
+    }
+}
+
+fn field_by_any_header(
+    record: &csv::StringRecord,
+    header_map: &[(String, usize)],
+    candidates: &[&str],
+) -> Option<String> {
+    candidates.iter().find_map(|candidate| {
+        header_map
+            .iter()
+            .find(|(header, _)| header == candidate || header.contains(candidate))
+            .and_then(|(_, index)| record.get(*index))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+    })
+}
+
+fn normalize_header(header: &str) -> String {
+    header.trim().to_lowercase().replace([' ', '-', '_'], "")
+}
+
+fn trim_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+}
+
+fn looks_like_csv(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| text.lines().next())
+        .is_some_and(|line| line.contains(','))
+}
+
+fn csv_error(error: csv::Error) -> AppError {
+    AppError::Parse(error.to_string())
 }
