@@ -402,3 +402,200 @@ fn looks_like_csv(bytes: &[u8]) -> bool {
 fn csv_error(error: csv::Error) -> AppError {
     AppError::Parse(error.to_string())
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn imports_saved_places_from_a_completed_archive_job() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let signed_url = format!("{base}/saved.csv?signature=fixture");
+        let state = serde_json::json!({"state": "COMPLETE", "urls": [signed_url]}).to_string();
+        let server = std::thread::spawn(move || {
+            let responses = [
+                (
+                    "POST /v1/portabilityArchive:initiate ",
+                    r#"{"archiveJobId":"fixture"}"#,
+                ),
+                (
+                    "GET /v1/archiveJobs/fixture/portabilityArchiveState ",
+                    r#"{"state":"IN_PROGRESS"}"#,
+                ),
+                (
+                    "GET /v1/archiveJobs/fixture/portabilityArchiveState ",
+                    &state,
+                ),
+                (
+                    "GET /saved.csv?signature=fixture ",
+                    "Title,URL\nLibrary,https://maps.google.com/?q=25.0%2C121.0\n",
+                ),
+            ];
+            for (expected, body) in responses {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with(expected), "{line}");
+                let mut authorized = false;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    authorized |=
+                        line.eq_ignore_ascii_case("authorization: Bearer fixture-token\r\n");
+                }
+                assert_eq!(
+                    authorized,
+                    expected.starts_with("POST /v1/") || expected.starts_with("GET /v1/")
+                );
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+        let client = DataPortabilityClient::with_base_url(base);
+        let job = client
+            .initiate_saved_places_archive("fixture-token")
+            .await
+            .unwrap();
+        let pending = client
+            .get_archive_state("fixture-token", &job.archive_job_id)
+            .await
+            .unwrap();
+        assert_eq!(pending.state, ArchiveState::InProgress);
+        let state = client
+            .get_archive_state("fixture-token", &job.archive_job_id)
+            .await
+            .unwrap();
+        let files = client.download_archive_files(&state).await.unwrap();
+        let parsed = parse_downloaded_archive_files(&files).unwrap();
+        server.join().unwrap();
+        assert!(parsed.skipped_files.is_empty());
+        assert_eq!(parsed.places[0].title.as_deref(), Some("Library"));
+    }
+
+    #[test]
+    fn parses_starred_places_geojson() {
+        let bytes = br#"{
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "geometry": {"type": "Point", "coordinates": [121.5654, 25.0330]},
+                    "properties": {
+                        "google_maps_url": "https://www.google.com/maps/place/?q=place_id:abc",
+                        "location": [
+                            {
+                                "name": "Taipei 101",
+                                "address": "No. 7, Xinyi Road, Taipei"
+                            }
+                        ]
+                    }
+                }
+            ]
+        }"#;
+
+        let places = parse_starred_places_geojson(bytes).unwrap();
+
+        assert_eq!(places.len(), 1);
+        assert_eq!(places[0].title.as_deref(), Some("Taipei 101"));
+        assert_eq!(places[0].place_name.as_deref(), Some("Taipei 101"));
+        assert_eq!(places[0].latitude.as_deref(), Some("25.033"));
+        assert_eq!(places[0].longitude.as_deref(), Some("121.5654"));
+        assert_eq!(
+            places[0].description.as_deref(),
+            Some("No. 7, Xinyi Road, Taipei")
+        );
+        assert_eq!(
+            places[0].url.as_deref(),
+            Some("https://www.google.com/maps/place/?q=place_id:abc")
+        );
+    }
+
+    #[test]
+    fn skips_zero_zero_starred_place_coordinates() {
+        let bytes = br#"{
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "geometry": {"type": "Point", "coordinates": [0, 0]},
+                    "properties": {"location": {"name": "Unknown"}}
+                }
+            ]
+        }"#;
+
+        let places = parse_starred_places_geojson(bytes).unwrap();
+
+        assert_eq!(places[0].latitude, None);
+        assert_eq!(places[0].longitude, None);
+    }
+
+    #[test]
+    fn parses_saved_collections_csv() {
+        let bytes = b"Title,URL,Note,Comments,Collection\nNight Market,\"https://maps.google.com/?q=25.0,121.0\",Try dinner,Busy,Food\n";
+
+        let places = parse_saved_collections_csv(bytes).unwrap();
+
+        assert_eq!(places.len(), 1);
+        assert_eq!(places[0].title.as_deref(), Some("Night Market"));
+        assert_eq!(
+            places[0].url.as_deref(),
+            Some("https://maps.google.com/?q=25.0,121.0")
+        );
+        assert_eq!(places[0].notes.as_deref(), Some("Try dinner"));
+        assert_eq!(places[0].comments.as_deref(), Some("Busy"));
+        assert_eq!(places[0].tags.as_deref(), Some("Food"));
+    }
+
+    #[test]
+    fn parses_downloaded_mixed_archive_files() {
+        let files = vec![
+            DownloadedArchiveFile {
+                url: "starred.geojson".into(),
+                bytes: br#"{"type":"FeatureCollection","features":[]}"#.to_vec(),
+            },
+            DownloadedArchiveFile {
+                url: "saved.csv".into(),
+                bytes: b"Title,URL\nPlace,https://example.com\n".to_vec(),
+            },
+            DownloadedArchiveFile {
+                url: "image.png".into(),
+                bytes: vec![1, 2, 3],
+            },
+        ];
+
+        let parsed = parse_downloaded_archive_files(&files).unwrap();
+
+        assert_eq!(parsed.places.len(), 1);
+        assert_eq!(parsed.skipped_files, vec!["image.png"]);
+    }
+
+    #[test]
+    fn deserializes_archive_state_response() {
+        let state: PortabilityArchiveState = serde_json::from_str(
+            r#"{
+                "state": "COMPLETE",
+                "urls": ["https://storage.googleapis.com/archive"],
+                "name": "archiveJobs/job-1/portabilityArchiveState"
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(state.state, ArchiveState::Complete);
+        assert_eq!(state.urls.len(), 1);
+    }
+}
