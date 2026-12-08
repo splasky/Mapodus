@@ -101,3 +101,45 @@ pub async fn proxy_login(base_url: &str, username: &str, password: &str) -> Resu
 
     Ok(auth)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_a_named_cookie_from_multiple_headers() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            SET_COOKIE,
+            "sessionid=abc==; Path=/; HttpOnly".parse().unwrap(),
+        );
+        headers.append(SET_COOKIE, "csrftoken=csrf; Secure".parse().unwrap());
+
+        assert_eq!(
+            extract_cookie(&headers, "sessionid").as_deref(),
+            Some("abc==")
+        );
+        assert_eq!(
+            extract_cookie(&headers, "csrftoken").as_deref(),
+            Some("csrf")
+        );
+        assert_eq!(extract_cookie(&headers, "Path"), None);
+    }
+
+    #[test]
+    fn extracts_the_csrf_value_from_the_login_form() {
+        let html = r#"<input type="hidden" name="csrfmiddlewaretoken" value="csrf-fixture">"#;
+        assert_eq!(
+            extract_hidden_input(html, "csrfmiddlewaretoken").as_deref(),
+            Some("csrf-fixture")
+        );
+        assert_eq!(extract_hidden_input(html, "other"), None);
+        assert_eq!(
+            extract_hidden_input(
+                r#"<input name="csrfmiddlewaretoken" value="unfinished"#,
+                "csrfmiddlewaretoken"
+            ),
+            None
+        );
+    }
+}
