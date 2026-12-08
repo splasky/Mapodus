@@ -46,7 +46,6 @@ jobs:
                   path: |
                       ~/.cargo/registry
                       ~/.cargo/git
-                      target
                   key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
 
             - name: Check formatting
@@ -76,6 +75,10 @@ jobs:
             - name: Install dependencies
               working-directory: frontend
               run: npm ci
+
+            - name: Test
+              working-directory: frontend
+              run: npm test
 
             - name: Build
               working-directory: frontend
@@ -117,7 +120,6 @@ jobs:
                   path: |
                       ~/.cargo/registry
                       ~/.cargo/git
-                      target
                   key: ${{ runner.os }}-desktop-cargo-${{ hashFiles('Cargo.lock') }}
 
             - name: Build desktop app crate
