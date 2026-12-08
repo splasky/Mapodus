@@ -20,12 +20,13 @@ pub mod settings;
 pub mod umap;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 
 pub fn routes() -> Router {
     let mut router = Router::new()
         .route(
             "/api/bookmarks/upload",
-            axum::routing::post(bookmarks::upload),
+            axum::routing::post(bookmarks::upload).layer(DefaultBodyLimit::max(50 * 1024 * 1024)),
         )
         .route("/api/bookmarks", axum::routing::get(bookmarks::list))
         .route(

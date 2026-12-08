@@ -153,3 +153,46 @@ fn parse_cookies(text: &str) -> std::collections::HashMap<String, String> {
     }
     map
 }
+
+#[cfg(test)]
+mod upload_tests {
+    use super::serve_on_available_port;
+
+    #[tokio::test]
+    async fn large_csv_upload_is_saved_in_session() {
+        let (address, server) = serve_on_available_port().await.unwrap();
+        let client = reqwest::Client::builder()
+            .cookie_store(true)
+            .build()
+            .unwrap();
+        let csv = format!(
+            "Title,Note,URL\nLarge test place,{},https://www.google.com/maps/search/?api=1&query=25.0%2C121.0\n",
+            "a".repeat(2 * 1024 * 1024)
+        );
+        let file = reqwest::multipart::Part::text(csv).file_name("places.csv");
+        let upload = client
+            .post(format!("http://{address}/api/bookmarks/upload"))
+            .multipart(reqwest::multipart::Form::new().part("file", file))
+            .send()
+            .await
+            .unwrap();
+        let status = upload.status();
+        assert!(
+            status.is_success(),
+            "{status}: {}",
+            upload.text().await.unwrap()
+        );
+        let result: serde_json::Value = client
+            .get(format!("http://{address}/api/bookmarks"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(result["bookmarks"][0]["title"], "Large test place");
+    }
+}
